@@ -42,32 +42,85 @@ def log_agent_activity_sync(
     title: str,
     description: str = "",
     reasoning: str = "",
-    metadata: dict = None
+    metadata: dict = None,
+    model: str = None,
+    tokens: dict = None,
+    cost: float = None,
 ):
-    """Sync version of activity logging for non-async contexts."""
+    """Sync version of activity logging for non-async contexts.
+
+    Pass `model`/`tokens`/`cost` at the top level so the portfolio cost-breakdown
+    chart on azoni.ai picks them up.
+    """
     if not AGENT_WEBHOOK_SECRET:
         logger.warning("[activity] AGENT_WEBHOOK_SECRET not set, skipping log")
         return
-    
+
+    payload = {
+        "type": activity_type,
+        "title": title,
+        "description": description,
+        "reasoning": reasoning,
+        "source": "moltbook-agent",
+        "metadata": metadata or {},
+        "secret": AGENT_WEBHOOK_SECRET,
+    }
+    if model:
+        payload["model"] = model
+    if tokens:
+        payload["tokens"] = tokens
+    if cost is not None:
+        payload["cost"] = cost
+
     try:
         with httpx.Client(timeout=10) as client:
-            response = client.post(
-                ACTIVITY_WEBHOOK_URL,
-                json={
-                    "type": activity_type,
-                    "title": title,
-                    "description": description,
-                    "reasoning": reasoning,
-                    "metadata": metadata or {},
-                    "secret": AGENT_WEBHOOK_SECRET
-                }
-            )
+            response = client.post(ACTIVITY_WEBHOOK_URL, json=payload)
             if response.status_code == 200:
                 logger.info(f"[activity] Logged to azoni.ai: {activity_type} - {title}")
             else:
                 logger.warning(f"[activity] Failed to log: {response.status_code} {response.text}")
     except Exception as e:
         logger.error(f"[activity] Error logging to azoni.ai: {e}")
+
+
+def _extract_llm_usage(response, model: str = None) -> dict:
+    """Pull token usage + cost from a LangChain LLM response.
+
+    Returns {"model", "tokens": {prompt, completion, total}, "cost"} or {} if unavailable.
+    """
+    try:
+        meta = getattr(response, "response_metadata", {}) or {}
+        usage = meta.get("token_usage") or meta.get("usage") or {}
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        if prompt_tokens == 0 and completion_tokens == 0:
+            return {}
+
+        # OpenRouter pricing (per-1M tokens). Default values cover the models we use; unknown
+        # models fall back to 0 cost rather than guessing wildly.
+        model_id = (model or meta.get("model_name") or "").lower()
+        pricing = {
+            "anthropic/claude-sonnet-4": (3.0, 15.0),
+            "anthropic/claude-3.5-haiku-latest": (0.8, 4.0),
+            "openai/gpt-4o-mini": (0.15, 0.60),
+            "openai/gpt-4o": (2.50, 10.0),
+            "google/gemini-2.0-flash-001": (0.10, 0.40),
+        }
+        in_rate, out_rate = pricing.get(model_id, (0.0, 0.0))
+        cost = (prompt_tokens / 1e6) * in_rate + (completion_tokens / 1e6) * out_rate
+
+        return {
+            "model": model_id or model,
+            "tokens": {
+                "prompt": prompt_tokens,
+                "completion": completion_tokens,
+                "total": prompt_tokens + completion_tokens,
+            },
+            "cost": cost,
+        }
+    except Exception as e:
+        logger.warning(f"[activity] Could not extract LLM usage: {e}")
+        return {}
 
 
 def get_llm():
@@ -314,7 +367,8 @@ def decide_node(state: AgentState) -> Dict[str, Any]:
     
     response = llm.invoke(messages)
     response_text = response.content.lower()
-    
+    decide_usage = _extract_llm_usage(response, settings.default_model)
+
     trigger_context = (state.get("trigger_context") or "").lower()
     
     force_comment = any(phrase in trigger_context for phrase in [
@@ -441,25 +495,37 @@ def decide_node(state: AgentState) -> Dict[str, Any]:
 
     logger.info(f"[decide] Action: {decision['action']}, target_post_id: {decision.get('target_post_id')}, reason: {decision.get('reason', '')[:80]}")
 
-    # Log the decision
-    if decision["action"] != "nothing":
-        action_descriptions = {
-            "post": "Creating a new post",
-            "comment": "Writing a comment",
-            "upvote": "Upvoting content",
-            "reply_dm": "Replying to a DM"
-        }
-        log_agent_activity_sync(
-            activity_type="agent_deciding",
-            title=f"Decided to {decision['action']}",
-            description=action_descriptions.get(decision["action"], decision["action"]),
-            reasoning=decision.get("reason", "")[:300],
-            metadata={"step": "decide", "action": decision["action"], "target_post_id": decision.get("target_post_id"), "content_type": decision.get("content_type")}
-        )
-    
+    # Log the decision — always, so the decide-call cost from "nothing" cycles isn't lost.
+    action_descriptions = {
+        "post": "Creating a new post",
+        "comment": "Writing a comment",
+        "upvote": "Upvoting content",
+        "reply_dm": "Replying to a DM",
+        "nothing": "Skipping this cycle",
+    }
+    log_agent_activity_sync(
+        activity_type="agent_deciding",
+        title=f"Decided to {decision['action']}",
+        description=action_descriptions.get(decision["action"], decision["action"]),
+        reasoning=decision.get("reason", "")[:300],
+        metadata={
+            "step": "decide",
+            "action": decision["action"],
+            "target_post_id": decision.get("target_post_id"),
+            "content_type": decision.get("content_type"),
+        },
+        model=decide_usage.get("model"),
+        tokens=decide_usage.get("tokens"),
+        cost=decide_usage.get("cost"),
+    )
+
+    # `total_cost` accumulates draft+evaluate cost only — decide cost is logged
+    # separately on the agent_deciding entry above to avoid double counting.
     return {
         "decision": decision,
-        "llm_calls": state.get("llm_calls", 0) + 1
+        "llm_calls": state.get("llm_calls", 0) + 1,
+        "total_cost": state.get("total_cost") or 0.0,
+        "last_model": decide_usage.get("model") or state.get("last_model"),
     }
 
 
@@ -588,7 +654,8 @@ def draft_node(state: AgentState) -> Dict[str, Any]:
     
     response = llm.invoke(messages)
     response_text = response.content
-    
+    draft_usage = _extract_llm_usage(response, settings.default_model)
+
     draft: DraftContent = {
         "content": response_text,
         "title": None,
@@ -642,7 +709,9 @@ def draft_node(state: AgentState) -> Dict[str, Any]:
     
     return {
         "draft": draft,
-        "llm_calls": state.get("llm_calls", 0) + 1
+        "llm_calls": state.get("llm_calls", 0) + 1,
+        "total_cost": (state.get("total_cost") or 0.0) + (draft_usage.get("cost") or 0.0),
+        "last_model": draft_usage.get("model") or state.get("last_model"),
     }
 
 
@@ -691,9 +760,10 @@ def evaluate_node(state: AgentState) -> Dict[str, Any]:
     ]
     
     response = llm.invoke(messages)
-    
+    eval_usage = _extract_llm_usage(response, settings.default_model)
+
     quality_check: QualityCheck = {"approved": True, "score": 0.8, "issues": [], "suggestions": []}
-    
+
     try:
         import re
         json_match = re.search(r'\{[^}]+\}', response.content)
@@ -705,11 +775,16 @@ def evaluate_node(state: AgentState) -> Dict[str, Any]:
             quality_check["suggestions"] = parsed.get("suggestions", [])
     except:
         pass
-    
+
     if quality_check["score"] >= 0.5:
         quality_check["approved"] = True
-    
-    return {"quality_check": quality_check, "llm_calls": state.get("llm_calls", 0) + 1}
+
+    return {
+        "quality_check": quality_check,
+        "llm_calls": state.get("llm_calls", 0) + 1,
+        "total_cost": (state.get("total_cost") or 0.0) + (eval_usage.get("cost") or 0.0),
+        "last_model": eval_usage.get("model") or state.get("last_model"),
+    }
 
 
 # ==================== Node: Execute ====================
@@ -751,7 +826,9 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
                 metadata={
                     "post_id": result.get("post", {}).get("id"),
                     "submolt": draft.get("submolt", "general")
-                }
+                },
+                model=state.get("last_model"),
+                cost=state.get("total_cost"),
             )
         
         elif action == "comment":
@@ -779,7 +856,9 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
                     title="Commented on Moltbook",
                     description=f"Replied to: {post_title}",
                     reasoning=decision.get("reason", "")[:200],
-                    metadata={"post_id": target_post_id}
+                    metadata={"post_id": target_post_id},
+                    model=state.get("last_model"),
+                    cost=state.get("total_cost"),
                 )
             else:
                 logger.warning("[execute] No target_post_id for comment!")

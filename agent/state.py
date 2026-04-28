@@ -94,3 +94,5 @@ class AgentState(TypedDict):
     completed_at: Optional[datetime]
     llm_calls: int
     tokens_used: int
+    total_cost: float  # cumulative USD across all LLM calls in this cycle
+    last_model: Optional[str]
