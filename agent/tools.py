@@ -290,7 +290,8 @@ class MoltbookClient:
         # Handle verification challenge — check multiple paths
         verification = self._find_verification(data, "post")
         if verification:
-            data = self._handle_verification(verification)
+            # Keep the post itself, its id is needed later
+            data["verification_result"] = self._handle_verification(verification)
 
         return data
     
@@ -337,7 +338,8 @@ class MoltbookClient:
         # Handle verification challenge — check multiple paths
         verification = self._find_verification(data, "comment")
         if verification:
-            data = self._handle_verification(verification)
+            # Keep the comment itself, its id is needed later
+            data["verification_result"] = self._handle_verification(verification)
 
         return data
     

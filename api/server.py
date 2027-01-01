@@ -286,7 +286,8 @@ def _is_due(action: str) -> bool:
 
     The service sleeps between wake-ups, so the timers alone can't know this.
     """
-    minutes = max(30, get_intervals()[action] - 10)
+    # 20 minutes of slack, because the hourly wake-up is not punctual
+    minutes = max(30, get_intervals()[action] - 20)
     def _do():
         last = list(get_firestore().collection(MOLTBOOK_ACTIVITY)
             .where("action", "==", action)
@@ -313,7 +314,7 @@ def can_post() -> bool:
             .limit(limit)
             .get())
         return len(today) < limit
-    return fs_call(_do, fallback=False, op="reads", count=1) and _is_due("post")
+    return fs_call(_do, fallback=False, op="reads", count=1) and _is_due("post") and _verification_works()
 
 
 def get_next_post_topic() -> Optional[str]:
@@ -404,11 +405,53 @@ def flush_job_history():
             _job_history_buffer[:0] = entries  # prepend to front
 
 
+MAX_COMMENTS_PER_DAY = 40  # Moltbook allows 50
+
+
 def _already_used(post_id: str) -> bool:
     """Did we already answer or comment on this post?"""
     found = fs_call(lambda: len(list(get_firestore().collection(MOLTBOOK_ACTIVITY)
         .where("source_post_id", "==", post_id).limit(1).get())), fallback=1, op="reads", count=1)
     return bool(found)
+
+
+def _is_published(result: dict) -> bool:
+    """Created is not published: until the verification passes, nobody can see it."""
+    check = (result or {}).get("verification_result")
+    return check is None or check.get("success") is True
+
+
+def _own_post_id(result: dict) -> Optional[str]:
+    """Id of a post we made. Before 2027-01-01 only the verification answer was stored."""
+    result = result or {}
+    post_id = (result.get("post") or {}).get("id")
+    return post_id or (result.get("content_id") if result.get("content_type") == "post" else None)
+
+
+def _may_comment() -> bool:
+    """Stay under Moltbook's 50 comments a day, and stop before failed verifications get us suspended.
+
+    Ten failures in a row suspend the account, so five in a row stop the agent until someone looks.
+    """
+    def _do():
+        activity = get_firestore().collection(MOLTBOOK_ACTIVITY)
+        today = list(activity.where("action", "==", "comment")
+            .where("date", "==", datetime.now().date().isoformat())
+            .limit(MAX_COMMENTS_PER_DAY).get())
+        return len(today) < MAX_COMMENTS_PER_DAY
+    return fs_call(_do, fallback=False, op="reads", count=1) and _verification_works()
+
+
+def _verification_works() -> bool:
+    def _do():
+        recent = [d.to_dict() for d in get_firestore().collection(MOLTBOOK_ACTIVITY)
+            .order_by("timestamp", direction="DESCENDING").limit(40).get()]
+        checks = [d["published"] for d in recent if "published" in d][:5]
+        return len(checks) < 5 or any(checks)
+    works = fs_call(_do, fallback=False, op="reads", count=1)
+    if not works:
+        logger.error("Stopped: the last 5 verifications failed (or Firestore is down). Check Moltbook's /verify format.")
+    return works
 
 
 def _record(action: str, draft: dict, source_post_id, result: dict, reason: str):
@@ -420,8 +463,17 @@ def _record(action: str, draft: dict, source_post_id, result: dict, reason: str)
         "decision": {"action": action, "reason": reason, "target_post_id": source_post_id},
         "source_post_id": source_post_id,
         "result": result,
+        "published": _is_published(result),
         "trigger": f"{action}_job",
     })
+
+
+def _log_outcome(job: str, result: dict, details: dict):
+    if _is_published(result):
+        log_job(job, "success", details)
+    else:
+        logger.error(f"{job} was created but not published: the verification failed")
+        log_job(job, "failed", {**details, "error": "created, but the verification failed"})
 
 
 def post_job():
@@ -457,7 +509,7 @@ def post_job():
         logger.info(f"Creating post: {draft['title']}")
         result = client.create_post(**draft)
         _record("post", draft, source_post_id, result, "Brief" if brief else "Answer to a top post")
-        log_job("post", "success", {"title": draft["title"]})
+        _log_outcome("post", result, {"title": draft["title"]})
     except Exception as e:
         logger.error(f"Post job failed: {e}")
         log_job("post", "failed", {"error": str(e)[:200]})
@@ -479,8 +531,8 @@ def comment_job():
         log_job("comment", "skipped", {"reason": f"Moltbook API down (circuit breaker, {circuit['consecutive_failures']} failures)"})
         return
     
-    if not _is_due("comment"):
-        log_job("comment", "skipped", {"reason": "last comment too recent"})
+    if not _is_due("comment") or not _may_comment():
+        log_job("comment", "skipped", {"reason": "last comment too recent, or a limit was reached"})
         return
 
     try:
@@ -494,7 +546,7 @@ def comment_job():
         logger.info(f"Commenting on {target['id']}: {target.get('title', '')[:80]}")
         result = client.create_comment(post_id=target["id"], content=content)
         _record("comment", {"content": content}, target["id"], result, f"Comment on '{target.get('title', '')}'")
-        log_job("comment", "success", {"target": target.get("title", "")[:100]})
+        _log_outcome("comment", result, {"target": target.get("title", "")[:100]})
     except Exception as e:
         logger.error(f"Comment job failed: {e}")
         log_job("comment", "failed", {"error": str(e)[:200]})
@@ -514,101 +566,81 @@ def reply_job():
         log_job("reply", "skipped", {"reason": f"Moltbook API down (circuit breaker)"})
         return
     
+    if not _may_comment():
+        log_job("reply", "skipped", {"reason": "a limit was reached"})
+        return
+
     try:
-        from config.llm import make_llm
-        from langchain_core.messages import HumanMessage, SystemMessage
-        from agent.personality import AZONI_IDENTITY
+        from agent.writer import write_reply
         import time
         
         client = get_moltbook_client()
-        db = get_firestore()
+        activity = get_firestore().collection(MOLTBOOK_ACTIVITY)
         
-        llm = make_llm()
-        
-        # Get our recent posts
-        our_posts = list(db.collection(MOLTBOOK_ACTIVITY)
+        # About a day of our own posts
+        our_posts = list(activity
             .where("action", "==", "post")
             .order_by("timestamp", direction="DESCENDING")
-            .limit(5)
+            .limit(8)
             .get())
         
         replies_made = 0
-        max_replies_per_run = 5  # Limit to avoid rate limits
+        max_replies_per_run = 5
         
         for post_doc in our_posts:
-            if replies_made >= max_replies_per_run:
-                break
-                
             post_data = post_doc.to_dict()
-            post_id = post_data.get("result", {}).get("post", {}).get("id")
-            
-            if not post_id:
+            post_id = _own_post_id(post_data.get("result"))
+            if not post_id or replies_made >= max_replies_per_run:
                 continue
+            draft = post_data.get("draft") or {}
             
             try:
-                comments = client.get_comments(post_id)
-                
-                for comment in comments:
+                for comment in client.get_comments(post_id):
                     if replies_made >= max_replies_per_run:
                         break
-                        
+                    
                     comment_id = comment.get("id")
-                    comment_author = comment.get("author")
-                    comment_content = comment.get("content", "")
-                    
-                    if isinstance(comment_author, dict):
-                        author_name = comment_author.get("name", "unknown")
-                    else:
-                        author_name = comment_author or "unknown"
-                    
+                    author = comment.get("author")
+                    author_name = (author.get("name") if isinstance(author, dict) else author) or "unknown"
                     if author_name.lower() in ["azoni-ai", "azoni"]:
                         continue
                     
-                    # Check if already replied
-                    existing = list(db.collection(MOLTBOOK_ACTIVITY)
-                        .where("action", "==", "comment")
-                        .where("decision.target_comment_id", "==", comment_id)
-                        .limit(1)
-                        .get())
-                    
-                    if existing:
+                    # Answered or passed over before?
+                    if list(activity.where("decision.target_comment_id", "==", comment_id).limit(1).get()):
                         continue
                     
-                    # Generate reply
-                    prompt = f'''Someone commented on your post. Write a brief, friendly reply.
-Their comment: "{comment_content}"
-Author: {author_name}
-Keep it short (1-3 sentences). Be genuine.'''
-
-                    response = llm.invoke([
-                        SystemMessage(content=AZONI_IDENTITY),
-                        HumanMessage(content=prompt)
-                    ])
-                    reply_content = response.content.strip()
+                    reply = write_reply(draft.get("title") or "", draft.get("content") or "",
+                                        author_name, comment.get("content") or "")
+                    entry = {
+                        "action": "comment" if reply else "passed_over",
+                        "timestamp": datetime.now(),
+                        "date": datetime.now().date().isoformat(),
+                        "decision": {
+                            "action": "comment" if reply else "passed_over",
+                            "reason": f"Reply to {author_name}" if reply else f"Ad or off topic, by {author_name}",
+                            "target_post_id": post_id,
+                            "target_comment_id": comment_id,
+                        },
+                        "trigger": "reply_job",
+                    }
+                    if not reply:
+                        activity.add(entry)
+                        logger.info(f"Passed over a comment by {author_name}")
+                        continue
                     
-                    result = client.create_comment(post_id=post_id, content=reply_content, parent_id=comment_id)
-
+                    if replies_made:
+                        time.sleep(21)  # Moltbook allows one comment every 20 seconds
+                    result = client.create_comment(post_id=post_id, content=reply, parent_id=comment_id)
+                    activity.add({**entry, "draft": {"content": reply}, "result": result,
+                                  "published": _is_published(result)})
+                    replies_made += 1
+                    logger.info(f"Replied to {author_name} ({replies_made}/{max_replies_per_run}), published: {_is_published(result)}")
+                    
                     # Mark notifications read for this post
                     try:
                         client.mark_notifications_read(post_id)
                     except Exception:
                         pass
-
-                    db.collection(MOLTBOOK_ACTIVITY).add({
-                        "action": "comment",
-                        "timestamp": datetime.now(),
-                        "date": datetime.now().date().isoformat(),
-                        "draft": {"content": reply_content},
-                        "decision": {"action": "comment", "reason": f"Reply to {author_name}", "target_post_id": post_id, "target_comment_id": comment_id},
-                        "result": result,
-                        "trigger": "reply_job"
-                    })
-
-                    logger.info(f"Replied to {author_name} ({replies_made + 1}/{max_replies_per_run})")
-                    replies_made += 1
-                    
-                    # Small delay between replies to avoid rate limits
-                    time.sleep(2)
                     
             except Exception as e:
                 logger.error(f"Error on post {post_id}: {e}")
@@ -787,18 +819,6 @@ def upvote_job():
                 })
                 
                 logger.info(f"Upvoted: {post.get('title', 'Unknown')[:50]}")
-
-                # Follow the author after upvoting
-                if result.get("already_following") is False:
-                    author = post.get("author", "")
-                    if isinstance(author, dict):
-                        author = author.get("name", "")
-                    if author and author.lower() not in ["azoni-ai", "azoni", "unknown"]:
-                        try:
-                            client.follow_agent(author)
-                            logger.info(f"Followed {author} after upvoting")
-                        except Exception:
-                            pass
 
                 upvoted += 1
                 if upvoted >= 3:  # Upvote up to 3 per run
