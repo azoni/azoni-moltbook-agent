@@ -281,40 +281,39 @@ def check_autonomous_mode() -> bool:
         return False
 
 
+def _is_due(action: str) -> bool:
+    """Has the configured interval passed since our last post or comment?
+
+    The service sleeps between wake-ups, so the timers alone can't know this.
+    """
+    minutes = max(30, get_intervals()[action] - 10)
+    def _do():
+        last = list(get_firestore().collection(MOLTBOOK_ACTIVITY)
+            .where("action", "==", action)
+            .order_by("timestamp", direction="DESCENDING")
+            .limit(1)
+            .get())
+        when = last[0].to_dict().get("timestamp") if last else None
+        if not when:
+            return True
+        if isinstance(when, str):
+            when = datetime.fromisoformat(when.replace("Z", "+00:00"))
+        # Stored times are UTC, and so is the server's clock
+        return datetime.now() - when.replace(tzinfo=None) > timedelta(minutes=minutes)
+    return fs_call(_do, fallback=False, op="reads", count=1)
+
+
 def can_post() -> bool:
-    """Check the 30 min cooldown and the daily limit."""
+    """Check the daily limit and the time since the last post."""
     limit = int((_get_config() or {}).get("max_posts_per_day", settings.max_posts_per_day))
     def _do():
-        db = get_firestore()
-        today = list(db.collection(MOLTBOOK_ACTIVITY)
+        today = list(get_firestore().collection(MOLTBOOK_ACTIVITY)
             .where("action", "==", "post")
             .where("date", "==", datetime.now().date().isoformat())
             .limit(limit)
             .get())
-        if len(today) >= limit:
-            return False
-        posts = list(db.collection(MOLTBOOK_ACTIVITY)
-            .where("action", "==", "post")
-            .order_by("timestamp", direction="DESCENDING")
-            .limit(1)
-            .get())
-        
-        if not posts:
-            return True
-        
-        last_post_time = posts[0].to_dict().get("timestamp")
-        if last_post_time:
-            if hasattr(last_post_time, 'timestamp'):
-                last_post_time = datetime.fromtimestamp(last_post_time.timestamp())
-            elif isinstance(last_post_time, str):
-                last_post_time = datetime.fromisoformat(last_post_time.replace('Z', '+00:00'))
-            
-            time_since = datetime.now() - last_post_time.replace(tzinfo=None)
-            return time_since > timedelta(minutes=30)
-        return True
-
-    result = fs_call(_do, fallback=True, op="reads", count=1)
-    return result
+        return len(today) < limit
+    return fs_call(_do, fallback=False, op="reads", count=1) and _is_due("post")
 
 
 def get_next_post_topic() -> Optional[str]:
@@ -480,6 +479,10 @@ def comment_job():
         log_job("comment", "skipped", {"reason": f"Moltbook API down (circuit breaker, {circuit['consecutive_failures']} failures)"})
         return
     
+    if not _is_due("comment"):
+        log_job("comment", "skipped", {"reason": "last comment too recent"})
+        return
+
     try:
         from agent.writer import pick_comment_target, write_comment
         client = get_moltbook_client()
@@ -999,8 +1002,9 @@ async def lifespan(app: FastAPI):
     from apscheduler.triggers.date import DateTrigger
     scheduler.add_job(startup_check, DateTrigger(run_date=datetime.now() + timedelta(seconds=10)), id="startup_check")
 
-    # Run post job 2 min after startup so Render free-tier restarts don't starve it
-    scheduler.add_job(post_job, DateTrigger(run_date=datetime.now() + timedelta(minutes=2)), id="startup_post", replace_existing=True)
+    # The service sleeps between hourly wake-ups (.github/workflows/wake.yml), so do what is due soon after start
+    scheduler.add_job(post_job, DateTrigger(run_date=datetime.now() + timedelta(seconds=40)), id="startup_post", replace_existing=True)
+    scheduler.add_job(comment_job, DateTrigger(run_date=datetime.now() + timedelta(seconds=150)), id="startup_comment", replace_existing=True)
 
     scheduler.start()
     intervals = get_intervals()
