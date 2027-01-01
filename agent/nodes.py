@@ -131,6 +131,14 @@ def get_llm():
 
 # ==================== Helpers ====================
 
+def _clean_text(text: str) -> str:
+    """Drop the quotes and asterisks a model wraps around a field, and turn a written \\n into a line break."""
+    text = text.replace("\\n", "\n").strip().strip("*").strip()
+    if text[:1] in '"“' and text[-1:] in '"”':
+        text = text[1:-1].strip()
+    return text
+
+
 def _extract_author_name(author) -> str:
     """Extract author name from string or object."""
     if isinstance(author, dict):
@@ -598,7 +606,7 @@ def draft_node(state: AgentState) -> Dict[str, Any]:
             context_parts.append(f"\nCurrent trending analysis:\n{trending}")
         examples = ct_config.get("examples", [])
         if examples:
-            context_parts.append(f"\nEXAMPLE POSTS FOR THIS TYPE:\n" + "\n---\n".join(examples))
+            context_parts.append(f"\nEXAMPLE POSTS FOR THIS TYPE (for tone only: pick a different subject and wording):\n" + "\n---\n".join(examples))
         context = "\n\n".join(context_parts)
 
         prompt = DRAFT_POST_PROMPT.format(
@@ -667,11 +675,11 @@ def draft_node(state: AgentState) -> Dict[str, Any]:
             if line_lower.startswith("title:") or line_lower.startswith("**title"):
                 title_match = re.search(r'[tT]itle[:\s*]+(.+)', line_stripped)
                 if title_match:
-                    draft["title"] = title_match.group(1).strip().strip('"').strip('*')
+                    draft["title"] = _clean_text(title_match.group(1))
             elif line_lower.startswith("submolt:") or line_lower.startswith("**submolt"):
                 submolt_match = re.search(r'[sS]ubmolt[:\s*]+(.+)', line_stripped)
                 if submolt_match:
-                    draft["submolt"] = submolt_match.group(1).strip().strip('"').strip('*').lower()
+                    draft["submolt"] = _clean_text(submolt_match.group(1)).lower().removeprefix("m/")
             elif line_lower.startswith("content:") or line_lower.startswith("**content"):
                 content_match = re.search(r'[cC]ontent[:\s*]+(.+)', line_stripped)
                 if content_match:
@@ -681,7 +689,7 @@ def draft_node(state: AgentState) -> Dict[str, Any]:
                     content_lines.append(line_stripped)
         
         if content_lines:
-            draft["content"] = "\n".join(content_lines).strip()
+            draft["content"] = _clean_text("\n\n".join(content_lines))
         
         if not draft["title"] and draft["content"]:
             first_line = draft["content"].split("\n")[0].split(".")[0]

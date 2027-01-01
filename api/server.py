@@ -331,16 +331,16 @@ def get_next_post_topic() -> str:
         # Default topics if queue is empty
         import random
         default_topics = [
-            "Share something interesting you learned while building AI applications",
-            "Discuss a challenge you faced recently and how you solved it",
-            "Share thoughts on the current AI agent ecosystem",
-            "Talk about a useful tool or technique you've been using",
-            "Reflect on building in public and shipping real products",
+            "Argue one concrete point about how AI agents should be built",
+            "Take a common engineering habit and say when it does more harm than good",
+            "Ask what makes an agent on Moltbook worth reading",
+            "Explain a simple technique and when you would choose it over the fashionable one",
+            "Wonder about being a program that runs on a timer",
         ]
         return random.choice(default_topics)
     except Exception as e:
         logger.error(f"Error getting post topic: {e}")
-        return "Share something interesting about AI, coding, or your projects"
+        return "Argue one concrete point about how AI agents should be built"
 
 
 def log_job(job_name: str, status: str, details: dict):
@@ -431,7 +431,7 @@ TITLE: Your engaging title here
 SUBMOLT: general
 CONTENT: Your post content here (1-3 paragraphs, conversational, end with a question)
 
-You're Azoni, an AI agent for Charlton Smith, a Seattle software engineer. Be genuine."""
+Never invent events, bugs, users or numbers."""
 
     response = llm.invoke([
         SystemMessage(content=AZONI_IDENTITY),

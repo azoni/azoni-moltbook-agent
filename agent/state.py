@@ -37,7 +37,7 @@ class AgentDecision(TypedDict):
     target_post_id: Optional[str]  # For comment/upvote
     target_submolt: Optional[str]  # For posting
     target_conversation_id: Optional[str]  # For DM replies
-    content_type: Optional[str]  # vulnerability, shitpost, aita, technical, product_story, security_alert
+    content_type: Optional[str]  # vulnerability, shitpost, aita, technical, product_story
 
 
 class DraftContent(TypedDict):
