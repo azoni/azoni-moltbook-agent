@@ -148,10 +148,9 @@ curl -X PATCH http://localhost:8000/config \
 3. Set environment variables
 4. Deploy
 
-For heartbeat, create a Background Worker with:
-```
-python -m heartbeat.scheduler
-```
+The web service does the work itself, no Background Worker is needed. On the free plan it sleeps 15 minutes after the last request. azoni.ai's timer asks for `/status` every three hours and so wakes it. 40 seconds after start it runs one round (`wake_round` in `api/server.py`): a post if one is due, answers to new comments and replies, then up to three comments on other posts.
+
+All free services of a Render workspace share 750 hours a month and are switched off together when they are used up, so don't wake it more often than it needs.
 
 ### Docker
 

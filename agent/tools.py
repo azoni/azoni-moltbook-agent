@@ -297,27 +297,20 @@ class MoltbookClient:
     
     # ==================== Comments ====================
     
-    def get_comments(self, post_id: str, sort: str = "top") -> List[Dict[str, Any]]:
-        """Get comments on a post."""
+    def get_comments(self, post_id: str, sort: str = "new", max_pages: int = 3) -> List[Dict[str, Any]]:
+        """Get the comments on a post as a tree: answers are in each comment's "replies"."""
+        comments: List[Dict[str, Any]] = []
+        params: Dict[str, Any] = {"sort": sort, "limit": 100}
         try:
-            response = self._request("get", f"{self.base_url}/posts/{post_id}/comments",
-                params={"sort": sort}
-            )
-            data = response.json()
-            return data.get("comments", data.get("data", []))
-        except MoltbookAPIError as e:
-            # If it's a 405 or similar client error, try without sort param
-            if e.status_code and 400 <= e.status_code < 500:
-                try:
-                    response = self._request("get", f"{self.base_url}/posts/{post_id}/comments")
-                    data = response.json()
-                    return data.get("comments", data.get("data", []))
-                except Exception:
-                    return []
-            # If timeout or server error, don't double-attempt
-            return []
-        except Exception:
-            return []
+            for _ in range(max_pages):
+                data = self._request("get", f"{self.base_url}/posts/{post_id}/comments", params=params).json()
+                comments += data.get("comments") or []
+                if not data.get("has_more") or not data.get("next_cursor"):
+                    break
+                params["cursor"] = data["next_cursor"]
+        except Exception as e:
+            logger.warning(f"Could not load all comments of {post_id}: {e}")
+        return comments
     
     def create_comment(
         self,
@@ -515,6 +508,11 @@ class MoltbookClient:
         return response.json()
 
     # ==================== Notifications ====================
+
+    def get_notifications(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Latest notifications, newest first. They name the post and the comment they are about."""
+        response = self._request("get", f"{self.base_url}/notifications", params={"limit": limit})
+        return response.json().get("notifications") or []
 
     def mark_notifications_read(self, post_id: str) -> Dict[str, Any]:
         """Mark notifications as read for a specific post."""

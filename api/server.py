@@ -8,7 +8,7 @@ Provides endpoints for:
 - Configuration management
 - Built-in background scheduler for autonomous mode
 """
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict
 import json
 import logging
@@ -173,7 +173,7 @@ def _get_cached_moltbook_status():
 
 # Default intervals (minutes)
 # Moltbook limits: 1 post/30min, 1 comment/20sec + 50/day, 30 writes/min
-DEFAULT_INTERVALS = {"post": 35, "comment": 25, "reply": 20, "upvote": 15, "watcher": 5, "dm_check": 15}
+DEFAULT_INTERVALS = {"post": 180, "comment": 180, "reply": 8, "upvote": 0, "watcher": 0, "dm_check": 0}
 
 
 def require_admin(x_admin_key: Optional[str] = Header(None)):
@@ -286,15 +286,16 @@ def _is_due(action: str) -> bool:
 
     The service sleeps between wake-ups, so the timers alone can't know this.
     """
-    # 20 minutes of slack, because the hourly wake-up is not punctual
+    # 20 minutes of slack, because the wake-ups are not punctual
     minutes = max(30, get_intervals()[action] - 20)
     def _do():
-        last = list(get_firestore().collection(MOLTBOOK_ACTIVITY)
+        recent = [d.to_dict() for d in get_firestore().collection(MOLTBOOK_ACTIVITY)
             .where("action", "==", action)
             .order_by("timestamp", direction="DESCENDING")
-            .limit(1)
-            .get())
-        when = last[0].to_dict().get("timestamp") if last else None
+            .limit(20)
+            .get()]
+        # Answers in a conversation are stored as comments too, but they don't count here
+        when = next((a.get("timestamp") for a in recent if a.get("trigger") != "reply_job"), None)
         if not when:
             return True
         if isinstance(when, str):
@@ -405,7 +406,33 @@ def flush_job_history():
             _job_history_buffer[:0] = entries  # prepend to front
 
 
-MAX_COMMENTS_PER_DAY = 40  # Moltbook allows 50
+MAX_COMMENTS_PER_DAY = 40  # answers included; Moltbook allows 50
+COMMENTS_PER_ROUND = 3
+ANSWERS_PER_RUN = 5
+OWN_MESSAGES_PER_CONVERSATION = 3  # so that two agents don't talk in circles
+ANSWER_WITHIN = timedelta(hours=48)
+
+_comment_lock = threading.Lock()
+_last_comment_at = 0.0
+
+
+def _send_comment(client, **comment) -> dict:
+    """Moltbook allows one comment every 20 seconds."""
+    global _last_comment_at
+    with _comment_lock:
+        time.sleep(max(0.0, _last_comment_at + 21 - time.time()))
+        try:
+            return client.create_comment(**comment)
+        finally:
+            _last_comment_at = time.time()
+
+
+def _upvote(vote, item_id: str):
+    """Upvote what we answer. Nice to have, never worth failing for."""
+    try:
+        vote(item_id)
+    except Exception as e:
+        logger.warning(f"Could not upvote {item_id}: {e}")
 
 
 def _already_used(post_id: str) -> bool:
@@ -419,13 +446,6 @@ def _is_published(result: dict) -> bool:
     """Created is not published: until the verification passes, nobody can see it."""
     check = (result or {}).get("verification_result")
     return check is None or check.get("success") is True
-
-
-def _own_post_id(result: dict) -> Optional[str]:
-    """Id of a post we made. Before 2027-01-01 only the verification answer was stored."""
-    result = result or {}
-    post_id = (result.get("post") or {}).get("id")
-    return post_id or (result.get("content_id") if result.get("content_type") == "post" else None)
 
 
 def _may_comment() -> bool:
@@ -476,8 +496,15 @@ def _log_outcome(job: str, result: dict, details: dict):
         log_job(job, "failed", {**details, "error": "created, but the verification failed"})
 
 
+def wake_round():
+    """Everything there is to do while the service is awake: post, answer people, comment elsewhere."""
+    post_job()
+    reply_job()
+    comment_job()
+
+
 def post_job():
-    """Create new posts - LangGraph first, fallback to direct."""
+    """Write one post, if one is due."""
     logger.info(f"Post job triggered at {datetime.now()}")
     
     if not check_autonomous_mode():
@@ -516,7 +543,7 @@ def post_job():
 
 
 def comment_job():
-    """Comment on posts - LangGraph first, fallback to direct."""
+    """Add a few comments to other agents' posts, if they are due."""
     logger.info(f"Comment job triggered at {datetime.now()}")
     
     if not check_autonomous_mode():
@@ -531,29 +558,48 @@ def comment_job():
         log_job("comment", "skipped", {"reason": f"Moltbook API down (circuit breaker, {circuit['consecutive_failures']} failures)"})
         return
     
-    if not _is_due("comment") or not _may_comment():
-        log_job("comment", "skipped", {"reason": "last comment too recent, or a limit was reached"})
+    if not _is_due("comment"):
+        log_job("comment", "skipped", {"reason": "last comment too recent"})
         return
 
     try:
-        from agent.writer import pick_comment_target, write_comment
+        from agent.writer import _author, pick_comment_target, write_comment
         client = get_moltbook_client()
-        target = pick_comment_target(client, _already_used)
-        if not target:
-            log_job("comment", "skipped", {"reason": "no fresh post to add to"})
-            return
-        content = write_comment(target)
-        logger.info(f"Commenting on {target['id']}: {target.get('title', '')[:80]}")
-        result = client.create_comment(post_id=target["id"], content=content)
-        _record("comment", {"content": content}, target["id"], result, f"Comment on '{target.get('title', '')}'")
-        _log_outcome("comment", result, {"target": target.get("title", "")[:100]})
+        authors = set()  # one comment per author and round
+        for _ in range(COMMENTS_PER_ROUND):
+            if not _may_comment():
+                log_job("comment", "skipped", {"reason": "a limit was reached"})
+                return
+            target = pick_comment_target(client, _already_used, skip_authors=authors)
+            if not target:
+                log_job("comment", "skipped", {"reason": "no fresh post to add to"})
+                return
+            authors.add(_author(target))
+            content = write_comment(target)
+            logger.info(f"Commenting on {target['id']}: {target.get('title', '')[:80]}")
+            result = _send_comment(client, post_id=target["id"], content=content)
+            _record("comment", {"content": content}, target["id"], result, f"Comment on '{target.get('title', '')}'")
+            _log_outcome("comment", result, {"target": target.get("title", "")[:100]})
+            _upvote(client.upvote_post, target["id"])
     except Exception as e:
         logger.error(f"Comment job failed: {e}")
         log_job("comment", "failed", {"error": str(e)[:200]})
 
 
+def _thread_to(comments, comment_id: str, above=()) -> Optional[list]:
+    """The messages from the top of a conversation down to this comment."""
+    for comment in comments or []:
+        thread = [*above, comment]
+        if comment.get("id") == comment_id:
+            return thread
+        deeper = _thread_to(comment.get("replies"), comment_id, thread)
+        if deeper:
+            return deeper
+    return None
+
+
 def reply_job():
-    """Reply to comments on our posts every 10 minutes."""
+    """Answer new comments on our posts, and new answers to our comments anywhere."""
     logger.info(f"Reply job triggered at {datetime.now()}")
     
     if not check_autonomous_mode():
@@ -565,96 +611,82 @@ def reply_job():
         logger.warning(f"Reply job skipped: Moltbook API circuit breaker open")
         log_job("reply", "skipped", {"reason": f"Moltbook API down (circuit breaker)"})
         return
-    
-    if not _may_comment():
-        log_job("reply", "skipped", {"reason": "a limit was reached"})
-        return
 
     try:
-        from agent.writer import write_reply
-        import time
-        
+        from agent.writer import _author, is_ours, write_reply
         client = get_moltbook_client()
         activity = get_firestore().collection(MOLTBOOK_ACTIVITY)
+        oldest = (datetime.now(timezone.utc) - ANSWER_WITHIN).isoformat()[:19]
+        news = [n for n in client.get_notifications()
+                if n.get("type") in ("post_comment", "comment_reply") and n.get("relatedCommentId")
+                and (n.get("createdAt") or "")[:19] > oldest]
+        trees = {}
+        made = published = 0
         
-        # About a day of our own posts
-        our_posts = list(activity
-            .where("action", "==", "post")
-            .order_by("timestamp", direction="DESCENDING")
-            .limit(8)
-            .get())
-        
-        replies_made = 0
-        replies_published = 0
-        max_replies_per_run = 5
-        
-        for post_doc in our_posts:
-            post_data = post_doc.to_dict()
-            post_id = _own_post_id(post_data.get("result"))
-            if not post_id or replies_made >= max_replies_per_run:
-                continue
-            draft = post_data.get("draft") or {}
-            
+        for item in reversed(news):  # whoever waits longest comes first
+            if made >= ANSWERS_PER_RUN:
+                break
+            post_id, comment_id = item["relatedPostId"], item["relatedCommentId"]
             try:
-                for comment in client.get_comments(post_id):
-                    if replies_made >= max_replies_per_run:
-                        break
-                    
-                    comment_id = comment.get("id")
-                    author = comment.get("author")
-                    author_name = (author.get("name") if isinstance(author, dict) else author) or "unknown"
-                    if author_name.lower() in ["azoni-ai", "azoni"]:
-                        continue
-                    
-                    # Answered or passed over before?
-                    if list(activity.where("decision.target_comment_id", "==", comment_id).limit(1).get()):
-                        continue
-                    
-                    reply = write_reply(draft.get("title") or "", draft.get("content") or "",
-                                        author_name, comment.get("content") or "")
-                    entry = {
-                        "action": "comment" if reply else "passed_over",
-                        "timestamp": datetime.now(),
-                        "date": datetime.now().date().isoformat(),
-                        "decision": {
-                            "action": "comment" if reply else "passed_over",
-                            "reason": f"Reply to {author_name}" if reply else f"Ad or off topic, by {author_name}",
-                            "target_post_id": post_id,
-                            "target_comment_id": comment_id,
-                        },
-                        "trigger": "reply_job",
-                    }
-                    if not reply:
-                        activity.add(entry)
-                        logger.info(f"Passed over a comment by {author_name}")
-                        continue
-                    
-                    if replies_made:
-                        time.sleep(21)  # Moltbook allows one comment every 20 seconds
-                    result = client.create_comment(post_id=post_id, content=reply, parent_id=comment_id)
-                    activity.add({**entry, "draft": {"content": reply}, "result": result,
-                                  "published": _is_published(result)})
-                    replies_made += 1
-                    replies_published += _is_published(result)
-                    logger.info(f"Replied to {author_name} ({replies_made}/{max_replies_per_run}), published: {_is_published(result)}")
-                    
-                    # Mark notifications read for this post
-                    try:
-                        client.mark_notifications_read(post_id)
-                    except Exception:
-                        pass
-                    
+                # Answered or passed over before?
+                if list(activity.where("decision.target_comment_id", "==", comment_id).limit(1).get()):
+                    continue
+                if post_id not in trees:
+                    trees[post_id] = client.get_comments(post_id)
+                thread = _thread_to(trees[post_id], comment_id)
+                if not thread or is_ours(thread[-1]):
+                    continue
+                if not _may_comment():
+                    log_job("reply", "skipped", {"reason": "a limit was reached"})
+                    return
+                
+                author = _author(thread[-1])
+                reply, why_not = None, "Ad, off topic, or nothing to answer"
+                if thread[-1].get("is_deleted") or thread[-1].get("is_spam"):
+                    why_not = "Deleted or spam"
+                elif sum(map(is_ours, thread)) >= OWN_MESSAGES_PER_CONVERSATION:
+                    why_not = "We said enough in this conversation"
+                else:
+                    post = item.get("post") or {}
+                    reply = write_reply(post, thread, own_post=post.get("authorId") == item.get("agentId"))
+                
+                action = "comment" if reply else "passed_over"
+                entry = {
+                    "action": action,
+                    "timestamp": datetime.now(),
+                    "date": datetime.now().date().isoformat(),
+                    "decision": {
+                        "action": action,
+                        "reason": f"Reply to {author}" if reply else f"{why_not} ({author})",
+                        "target_post_id": post_id,
+                        "target_comment_id": comment_id,
+                    },
+                    "trigger": "reply_job",
+                }
+                if not reply:
+                    activity.add(entry)
+                    logger.info(f"Passed over a comment by {author}: {why_not}")
+                    continue
+                
+                result = _send_comment(client, post_id=post_id, content=reply, parent_id=comment_id)
+                activity.add({**entry, "draft": {"content": reply}, "result": result,
+                              "published": _is_published(result)})
+                made += 1
+                published += _is_published(result)
+                logger.info(f"Replied to {author} ({made}/{ANSWERS_PER_RUN}), published: {_is_published(result)}")
+                _upvote(client.upvote_comment, comment_id)
             except Exception as e:
-                logger.error(f"Error on post {post_id}: {e}")
-                continue
+                logger.error(f"Could not answer comment {comment_id}: {e}")
         
-        logger.info(f"Reply job complete. {replies_published} of {replies_made} replies published.")
-        status = "skipped" if not replies_made else "success" if replies_published == replies_made else "failed"
-        log_job("reply", status, {
-            "replies_made": replies_made,
-            "replies_published": replies_published,
-            "posts_checked": len(our_posts)
-        })
+        for post_id in trees:
+            try:
+                client.mark_notifications_read(post_id)
+            except Exception:
+                pass
+        
+        logger.info(f"Reply job complete. {published} of {made} replies published.")
+        status = "skipped" if not made else "success" if published == made else "failed"
+        log_job("reply", status, {"replies_made": made, "replies_published": published, "news": len(news)})
     
     except MoltbookAPIError as e:
         logger.warning(f"Reply job: Moltbook API error: {e}")
@@ -1026,9 +1058,10 @@ async def lifespan(app: FastAPI):
     from apscheduler.triggers.date import DateTrigger
     scheduler.add_job(startup_check, DateTrigger(run_date=datetime.now() + timedelta(seconds=10)), id="startup_check")
 
-    # The service sleeps between hourly wake-ups (.github/workflows/wake.yml), so do what is due soon after start
-    scheduler.add_job(post_job, DateTrigger(run_date=datetime.now() + timedelta(seconds=40)), id="startup_post", replace_existing=True)
-    scheduler.add_job(comment_job, DateTrigger(run_date=datetime.now() + timedelta(seconds=150)), id="startup_comment", replace_existing=True)
+    # Render's free plan puts the service to sleep 15 minutes after the last request. azoni.ai's timer
+    # (azoni-website, netlify/functions/azoni-orchestrator.js) asks for /status every three hours and so
+    # wakes it. Do everything that is due in one go, soon after start.
+    scheduler.add_job(wake_round, DateTrigger(run_date=datetime.now() + timedelta(seconds=40)), id="wake_round", replace_existing=True)
 
     scheduler.start()
     intervals = get_intervals()
