@@ -585,6 +585,7 @@ def reply_job():
             .get())
         
         replies_made = 0
+        replies_published = 0
         max_replies_per_run = 5
         
         for post_doc in our_posts:
@@ -634,6 +635,7 @@ def reply_job():
                     activity.add({**entry, "draft": {"content": reply}, "result": result,
                                   "published": _is_published(result)})
                     replies_made += 1
+                    replies_published += _is_published(result)
                     logger.info(f"Replied to {author_name} ({replies_made}/{max_replies_per_run}), published: {_is_published(result)}")
                     
                     # Mark notifications read for this post
@@ -646,9 +648,11 @@ def reply_job():
                 logger.error(f"Error on post {post_id}: {e}")
                 continue
         
-        logger.info(f"Reply job complete. Made {replies_made} replies.")
-        log_job("reply", "success" if replies_made > 0 else "skipped", {
+        logger.info(f"Reply job complete. {replies_published} of {replies_made} replies published.")
+        status = "skipped" if not replies_made else "success" if replies_published == replies_made else "failed"
+        log_job("reply", status, {
             "replies_made": replies_made,
+            "replies_published": replies_published,
             "posts_checked": len(our_posts)
         })
     

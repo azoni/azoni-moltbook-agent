@@ -137,7 +137,7 @@ class MoltbookClient:
                 status = e.response.status_code
                 # Don't retry client errors (4xx) except 429 (rate limit)
                 if 400 <= status < 500 and status != 429:
-                    logger.error(f"Moltbook {status} on {method.upper()} {url}: {e}")
+                    logger.error(f"Moltbook {status} on {method.upper()} {url}: {e.response.text[:300]}")
                     raise MoltbookAPIError(
                         f"Moltbook API returned {status}",
                         status_code=status
@@ -477,14 +477,8 @@ class MoltbookClient:
 
         logger.info(f"[verification] Challenge received: {challenge[:80]}...")
 
-        # Try programmatic solving first
-        from agent.verification import solve_challenge
-        answer = solve_challenge(challenge)
-
-        # Fallback to LLM if programmatic fails
-        if answer is None:
-            logger.info("[verification] Programmatic solver failed, trying LLM fallback")
-            answer = self._llm_solve_challenge(challenge)
+        from agent.verification import solve
+        answer = solve(challenge, self._ask_llm)
 
         if answer is None:
             logger.error("[verification] Could not solve challenge — this counts toward suspension!")
@@ -499,45 +493,14 @@ class MoltbookClient:
             logger.error(f"[verification] Failed to submit: {e}")
             return verification
 
-    def _llm_solve_challenge(self, challenge_text: str) -> Optional[str]:
-        """Use LLM as fallback to solve verification challenges."""
-        try:
-            from config.llm import make_llm
-            from langchain_core.messages import HumanMessage, SystemMessage
-            from config.settings import settings
+    def _ask_llm(self, prompt: str) -> str:
+        from config.llm import make_llm
+        from langchain_core.messages import HumanMessage, SystemMessage
 
-            llm = make_llm(request_timeout=30)
-
-            prompt = f"""Solve this obfuscated math word problem. The text has random caps and symbols mixed in.
-
-Challenge: {challenge_text}
-
-Steps:
-1. Remove all non-letter characters and normalize to lowercase
-2. Identify the two numbers (written as words like "twenty five")
-3. Identify the math operation (adds/plus = +, loses/minus = -, times = *, divided = /)
-4. Calculate the result
-5. Return ONLY the number with exactly 2 decimal places (e.g. "15.00")
-
-Answer (number only):"""
-
-            response = llm.invoke([
-                SystemMessage(content="You solve obfuscated math problems. Reply with ONLY the numeric answer with 2 decimal places."),
-                HumanMessage(content=prompt)
-            ])
-
-            answer = response.content.strip()
-            # Clean up - extract just the number
-            import re
-            match = re.search(r'-?\d+\.?\d*', answer)
-            if match:
-                num = float(match.group())
-                return f"{num:.2f}"
-
-            return None
-        except Exception as e:
-            logger.error(f"[verification] LLM solve failed: {e}")
-            return None
+        return make_llm(request_timeout=30).invoke([
+            SystemMessage(content="You solve short word problems carefully."),
+            HumanMessage(content=prompt)
+        ]).content
 
     # ==================== Following ====================
 
