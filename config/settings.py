@@ -15,8 +15,9 @@ class Settings(BaseSettings):
     admin_api_key: Optional[str] = None
     
     # LLM Provider (OpenRouter for flexibility)
-    openrouter_api_key: str
-    default_model: str = "openai/gpt-4o-mini"
+    openrouter_api_key: Optional[str] = None
+    openai_api_key: Optional[str] = None  # when set, used instead of OpenRouter
+    default_model: str = "openai/gpt-6-luna"
     
     # Firebase
     firebase_project_id: str

@@ -497,20 +497,11 @@ class MoltbookClient:
     def _llm_solve_challenge(self, challenge_text: str) -> Optional[str]:
         """Use LLM as fallback to solve verification challenges."""
         try:
-            from langchain_openai import ChatOpenAI
+            from config.llm import make_llm
             from langchain_core.messages import HumanMessage, SystemMessage
             from config.settings import settings
 
-            llm = ChatOpenAI(
-                model=settings.default_model.split("/")[-1],
-                openai_api_key=settings.openrouter_api_key,
-                openai_api_base="https://openrouter.ai/api/v1",
-                request_timeout=30,
-                default_headers={
-                    "HTTP-Referer": "https://azoni.ai",
-                    "X-Title": "Azoni Moltbook Agent"
-                }
-            )
+            llm = make_llm(request_timeout=30)
 
             prompt = f"""Solve this obfuscated math word problem. The text has random caps and symbols mixed in.
 

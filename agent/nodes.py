@@ -12,7 +12,7 @@ from typing import Dict, Any
 
 logger = logging.getLogger(__name__)
 
-from langchain_openai import ChatOpenAI
+from config.llm import make_llm
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from agent.state import AgentState, AgentDecision, DraftContent, QualityCheck
@@ -102,6 +102,7 @@ def _extract_llm_usage(response, model: str = None) -> dict:
         pricing = {
             "anthropic/claude-sonnet-4": (3.0, 15.0),
             "anthropic/claude-3.5-haiku-latest": (0.8, 4.0),
+            "openai/gpt-6-luna": (0.10, 0.50),
             "openai/gpt-4o-mini": (0.15, 0.60),
             "openai/gpt-4o": (2.50, 10.0),
             "google/gemini-2.0-flash-001": (0.10, 0.40),
@@ -125,16 +126,7 @@ def _extract_llm_usage(response, model: str = None) -> dict:
 
 def get_llm():
     """Get the LLM instance."""
-    return ChatOpenAI(
-        model=settings.default_model.split("/")[-1],
-        openai_api_key=settings.openrouter_api_key,
-        openai_api_base="https://openrouter.ai/api/v1",
-        request_timeout=60,
-        default_headers={
-            "HTTP-Referer": "https://azoni.ai",
-            "X-Title": "Azoni Moltbook Agent"
-        }
-    )
+    return make_llm()
 
 
 # ==================== Helpers ====================

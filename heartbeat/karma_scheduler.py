@@ -21,7 +21,7 @@ from agent.nodes import _extract_author_name
 from config.firebase import get_firestore, MOLTBOOK_CONFIG, MOLTBOOK_STATE, MOLTBOOK_ACTIVITY
 from config.settings import settings
 
-from langchain_openai import ChatOpenAI
+from config.llm import make_llm
 from langchain_core.messages import HumanMessage, SystemMessage
 from agent.personality import AZONI_IDENTITY, CONTENT_TYPES
 
@@ -44,15 +44,7 @@ def check_autonomous_mode() -> bool:
 
 def get_llm():
     """Get the LLM instance."""
-    return ChatOpenAI(
-        model=settings.default_model.split("/")[-1],
-        openai_api_key=settings.openrouter_api_key,
-        openai_api_base="https://openrouter.ai/api/v1",
-        default_headers={
-            "HTTP-Referer": "https://azoni.ai",
-            "X-Title": "Azoni Moltbook Agent"
-        }
-    )
+    return make_llm()
 
 
 def can_post() -> bool:

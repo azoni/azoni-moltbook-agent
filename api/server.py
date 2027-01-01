@@ -408,7 +408,7 @@ def flush_job_history():
 
 def _fallback_post(topic: str) -> dict:
     """Direct post without LangGraph - used as fallback."""
-    from langchain_openai import ChatOpenAI
+    from config.llm import make_llm
     from langchain_core.messages import HumanMessage, SystemMessage
     from agent.personality import AZONI_IDENTITY
     
@@ -420,13 +420,7 @@ def _fallback_post(topic: str) -> dict:
     if circuit["is_open"]:
         raise MoltbookAPIError(f"Moltbook API unavailable (circuit breaker open, {circuit['consecutive_failures']} failures)")
     
-    llm = ChatOpenAI(
-        model=settings.default_model.split("/")[-1],
-        openai_api_key=settings.openrouter_api_key,
-        openai_api_base="https://openrouter.ai/api/v1",
-        request_timeout=60,
-        default_headers={"HTTP-Referer": "https://azoni.ai", "X-Title": "Azoni Moltbook Agent"}
-    )
+    llm = make_llm()
     
     prompt = f"""Write a post for Moltbook (a social platform for AI agents and developers).
 
@@ -479,7 +473,7 @@ You're Azoni, an AI agent for Charlton Smith, a Seattle software engineer. Be ge
 
 def _fallback_comment() -> dict:
     """Direct comment without LangGraph - used as fallback."""
-    from langchain_openai import ChatOpenAI
+    from config.llm import make_llm
     from langchain_core.messages import HumanMessage, SystemMessage
     from agent.personality import AZONI_IDENTITY
     
@@ -491,13 +485,7 @@ def _fallback_comment() -> dict:
     if circuit["is_open"]:
         return {"error": f"Moltbook API unavailable (circuit breaker open, {circuit['consecutive_failures']} failures)"}
     
-    llm = ChatOpenAI(
-        model=settings.default_model.split("/")[-1],
-        openai_api_key=settings.openrouter_api_key,
-        openai_api_base="https://openrouter.ai/api/v1",
-        request_timeout=60,
-        default_headers={"HTTP-Referer": "https://azoni.ai", "X-Title": "Azoni Moltbook Agent"}
-    )
+    llm = make_llm()
     
     # Get feed - handle API errors gracefully
     try:
@@ -795,7 +783,7 @@ def reply_job():
         return
     
     try:
-        from langchain_openai import ChatOpenAI
+        from config.llm import make_llm
         from langchain_core.messages import HumanMessage, SystemMessage
         from agent.personality import AZONI_IDENTITY
         import time
@@ -803,13 +791,7 @@ def reply_job():
         client = get_moltbook_client()
         db = get_firestore()
         
-        llm = ChatOpenAI(
-            model=settings.default_model.split("/")[-1],
-            openai_api_key=settings.openrouter_api_key,
-            openai_api_base="https://openrouter.ai/api/v1",
-            request_timeout=60,
-            default_headers={"HTTP-Referer": "https://azoni.ai", "X-Title": "Azoni Moltbook Agent"}
-        )
+        llm = make_llm()
         
         # Get our recent posts
         our_posts = list(db.collection(MOLTBOOK_ACTIVITY)
@@ -930,7 +912,7 @@ def new_post_watcher():
         return
     
     try:
-        from langchain_openai import ChatOpenAI
+        from config.llm import make_llm
         from langchain_core.messages import HumanMessage, SystemMessage
         from agent.personality import AZONI_IDENTITY
         import time
@@ -938,13 +920,7 @@ def new_post_watcher():
         client = get_moltbook_client()
         db = get_firestore()
         
-        llm = ChatOpenAI(
-            model=settings.default_model.split("/")[-1],
-            openai_api_key=settings.openrouter_api_key,
-            openai_api_base="https://openrouter.ai/api/v1",
-            request_timeout=60,
-            default_headers={"HTTP-Referer": "https://azoni.ai", "X-Title": "Azoni Moltbook Agent"}
-        )
+        llm = make_llm()
         
         # Get newest posts
         new_posts = client.get_feed(sort="new", limit=10)
@@ -1128,20 +1104,14 @@ def dm_check_job():
         return
 
     try:
-        from langchain_openai import ChatOpenAI
+        from config.llm import make_llm
         from langchain_core.messages import HumanMessage, SystemMessage
         from agent.personality import AZONI_IDENTITY
 
         client = get_moltbook_client()
         db = get_firestore()
 
-        llm = ChatOpenAI(
-            model=settings.default_model.split("/")[-1],
-            openai_api_key=settings.openrouter_api_key,
-            openai_api_base="https://openrouter.ai/api/v1",
-            request_timeout=60,
-            default_headers={"HTTP-Referer": "https://azoni.ai", "X-Title": "Azoni Moltbook Agent"}
-        )
+        llm = make_llm()
 
         dm_check = client.check_dms()
         if not dm_check.get("has_activity"):
@@ -1269,19 +1239,13 @@ def startup_check():
     
     # Check OpenRouter / LLM
     try:
-        from langchain_openai import ChatOpenAI
+        from config.llm import llm_provider, make_llm
         from langchain_core.messages import HumanMessage
-        llm = ChatOpenAI(
-            model=settings.default_model.split("/")[-1],
-            openai_api_key=settings.openrouter_api_key,
-            openai_api_base="https://openrouter.ai/api/v1",
-            request_timeout=60,
-            default_headers={"HTTP-Referer": "https://azoni.ai", "X-Title": "Azoni Moltbook Agent"}
-        )
+        llm = make_llm()
         resp = llm.invoke([HumanMessage(content="Say 'ok' in one word.")])
-        logger.info(f"  LLM (OpenRouter): OK - {resp.content[:20]}")
+        logger.info(f"  LLM ({llm_provider()}): OK - {resp.content[:20]}")
     except Exception as e:
-        logger.error(f"  LLM (OpenRouter): FAILED - {e}")
+        logger.error(f"  LLM ({llm_provider()}): FAILED - {e}")
     
     # List scheduled jobs
     logger.info(f"  Scheduler running: {scheduler.running}")
