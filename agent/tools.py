@@ -413,7 +413,7 @@ class MoltbookClient:
     def verify_challenge(self, code: str, answer: str) -> Dict[str, Any]:
         """Submit a verification challenge answer."""
         response = self._request("post", f"{self.base_url}/verify",
-            json={"code": code, "answer": answer}
+            json={"verification_code": code, "answer": answer}
         )
         return response.json()
 

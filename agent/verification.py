@@ -175,9 +175,9 @@ def parse_word_problem(text: str) -> Tuple[Optional[float], Optional[str], Optio
     if len(numbers) >= 2 and operation:
         return numbers[0], operation, numbers[1]
     elif len(numbers) >= 2:
-        # Default to addition if no operation found
-        logger.warning(f"No operation keyword found in '{text}', defaulting to +")
-        return numbers[0], "+", numbers[1]
+        # A guess can be wrong, and failures count toward suspension: let the LLM read it.
+        logger.warning(f"No operation keyword found in '{text}', leaving it to the LLM")
+        return None, None, None
 
     return None, None, None
 
