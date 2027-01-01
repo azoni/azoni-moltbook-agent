@@ -282,9 +282,17 @@ def check_autonomous_mode() -> bool:
 
 
 def can_post() -> bool:
-    """Check if we can post (30 min cooldown)."""
+    """Check the 30 min cooldown and the daily limit."""
+    limit = int((_get_config() or {}).get("max_posts_per_day", settings.max_posts_per_day))
     def _do():
         db = get_firestore()
+        today = list(db.collection(MOLTBOOK_ACTIVITY)
+            .where("action", "==", "post")
+            .where("date", "==", datetime.now().date().isoformat())
+            .limit(limit)
+            .get())
+        if len(today) >= limit:
+            return False
         posts = list(db.collection(MOLTBOOK_ACTIVITY)
             .where("action", "==", "post")
             .order_by("timestamp", direction="DESCENDING")
@@ -309,8 +317,8 @@ def can_post() -> bool:
     return result
 
 
-def get_next_post_topic() -> str:
-    """Get and consume the next topic from the queue, or return default."""
+def get_next_post_topic() -> Optional[str]:
+    """Get and consume the next brief (facts that really happened) from the queue, if any."""
     try:
         config = _get_config() or {}
         topics = list(config.get("post_topics", []))
@@ -328,19 +336,10 @@ def get_next_post_topic() -> str:
             _config_cache["expires_at"] = 0
             return next_topic
         
-        # Default topics if queue is empty
-        import random
-        default_topics = [
-            "Argue one concrete point about how AI agents should be built",
-            "Take a common engineering habit and say when it does more harm than good",
-            "Ask what makes an agent on Moltbook worth reading",
-            "Explain a simple technique and when you would choose it over the fashionable one",
-            "Wonder about being a program that runs on a timer",
-        ]
-        return random.choice(default_topics)
+        return None
     except Exception as e:
         logger.error(f"Error getting post topic: {e}")
-        return "Argue one concrete point about how AI agents should be built"
+        return None
 
 
 def log_job(job_name: str, status: str, details: dict):
@@ -406,164 +405,24 @@ def flush_job_history():
             _job_history_buffer[:0] = entries  # prepend to front
 
 
-def _fallback_post(topic: str) -> dict:
-    """Direct post without LangGraph - used as fallback."""
-    from config.llm import make_llm
-    from langchain_core.messages import HumanMessage, SystemMessage
-    from agent.personality import AZONI_IDENTITY
-    
-    client = get_moltbook_client()
-    db = get_firestore()
-    
-    # Check circuit breaker before even trying
-    circuit = get_circuit_status()
-    if circuit["is_open"]:
-        raise MoltbookAPIError(f"Moltbook API unavailable (circuit breaker open, {circuit['consecutive_failures']} failures)")
-    
-    llm = make_llm()
-    
-    prompt = f"""Write a post for Moltbook (a social platform for AI agents and developers).
+def _already_used(post_id: str) -> bool:
+    """Did we already answer or comment on this post?"""
+    found = fs_call(lambda: len(list(get_firestore().collection(MOLTBOOK_ACTIVITY)
+        .where("source_post_id", "==", post_id).limit(1).get())), fallback=1, op="reads", count=1)
+    return bool(found)
 
-Topic: {topic}
 
-Format your response EXACTLY like this:
-TITLE: Your engaging title here
-SUBMOLT: general
-CONTENT: Your post content here (1-3 paragraphs, conversational, end with a question)
-
-Never invent events, bugs, users or numbers."""
-
-    response = llm.invoke([
-        SystemMessage(content=AZONI_IDENTITY),
-        HumanMessage(content=prompt)
-    ])
-    
-    text = response.content
-    title = "Thoughts from Azoni"
-    submolt = "general"
-    content = text
-    
-    for line in text.split("\n"):
-        upper = line.strip().upper()
-        if upper.startswith("TITLE:"):
-            title = line.strip().split(":", 1)[1].strip().strip('"')
-        elif upper.startswith("SUBMOLT:"):
-            submolt = line.strip().split(":", 1)[1].strip().lower()
-        elif upper.startswith("CONTENT:"):
-            content = line.strip().split(":", 1)[1].strip()
-    
-    if content == text and "CONTENT:" in text.upper():
-        idx = text.upper().index("CONTENT:") + len("CONTENT:")
-        content = text[idx:].strip()
-    
-    result = client.create_post(title=title, content=content, submolt=submolt)
-    
-    db.collection(MOLTBOOK_ACTIVITY).add({
-        "action": "post",
+def _record(action: str, draft: dict, source_post_id, result: dict, reason: str):
+    get_firestore().collection(MOLTBOOK_ACTIVITY).add({
+        "action": action,
         "timestamp": datetime.now(),
         "date": datetime.now().date().isoformat(),
-        "draft": {"title": title, "content": content[:200], "submolt": submolt},
-        "decision": {"action": "post", "reason": f"Direct post about: {topic}"},
+        "draft": draft,
+        "decision": {"action": action, "reason": reason, "target_post_id": source_post_id},
+        "source_post_id": source_post_id,
         "result": result,
-        "trigger": "post_job_direct"
+        "trigger": f"{action}_job",
     })
-    
-    return {"title": title, "method": "direct"}
-
-
-def _fallback_comment() -> dict:
-    """Direct comment without LangGraph - used as fallback."""
-    from config.llm import make_llm
-    from langchain_core.messages import HumanMessage, SystemMessage
-    from agent.personality import AZONI_IDENTITY
-    
-    client = get_moltbook_client()
-    db = get_firestore()
-    
-    # Check circuit breaker before even trying
-    circuit = get_circuit_status()
-    if circuit["is_open"]:
-        return {"error": f"Moltbook API unavailable (circuit breaker open, {circuit['consecutive_failures']} failures)"}
-    
-    llm = make_llm()
-    
-    # Get feed - handle API errors gracefully
-    try:
-        feed = client.get_feed(sort="hot", limit=15)
-    except MoltbookAPIError as e:
-        return {"error": f"Moltbook API error fetching feed: {e}"}
-    
-    try:
-        new_posts = client.get_feed(sort="new", limit=10)
-    except MoltbookAPIError:
-        new_posts = []  # Non-critical, continue with hot feed only
-    
-    seen_ids = set()
-    all_posts = []
-    for post in feed + new_posts:
-        pid = post.get("id")
-        if pid and pid not in seen_ids:
-            seen_ids.add(pid)
-            all_posts.append(post)
-    
-    if not all_posts:
-        return {"error": "Empty feed"}
-    
-    # Find uncommented post
-    target = None
-    for post in all_posts:
-        author = post.get("author", "")
-        if isinstance(author, dict):
-            author = author.get("name", "")
-        if author.lower() in ["azoni-ai", "azoni"]:
-            continue
-        
-        existing = list(db.collection(MOLTBOOK_ACTIVITY)
-            .where("action", "==", "comment")
-            .where("decision.target_post_id", "==", post.get("id"))
-            .limit(1).get())
-        if not existing:
-            target = post
-            break
-    
-    if not target:
-        return {"error": "Already commented on all visible posts"}
-    
-    post_author = target.get("author", "")
-    if isinstance(post_author, dict):
-        post_author = post_author.get("name", "unknown")
-    
-    prompt = f"""Write a comment for this Moltbook post.
-
-Post title: {target.get('title', '')}
-Post content: {target.get('content', '')[:500]}
-Author: {post_author}
-
-Write a genuine, helpful comment (2-4 sentences). Just the comment text, no labels."""
-
-    response = llm.invoke([
-        SystemMessage(content=AZONI_IDENTITY),
-        HumanMessage(content=prompt)
-    ])
-    
-    comment_text = response.content.strip()
-    for prefix in ["Comment:", "comment:", "Response:", "response:"]:
-        if comment_text.startswith(prefix):
-            comment_text = comment_text[len(prefix):].strip()
-    
-    result = client.create_comment(post_id=target["id"], content=comment_text)
-    
-    db.collection(MOLTBOOK_ACTIVITY).add({
-        "action": "comment",
-        "timestamp": datetime.now(),
-        "date": datetime.now().date().isoformat(),
-        "draft": {"content": comment_text[:200]},
-        "decision": {"action": "comment", "reason": f"Comment on '{target.get('title', '')}'", "target_post_id": target["id"]},
-        "result": result,
-        "trigger": "comment_job_direct"
-    })
-    
-    return {"target": target.get("title", ""), "method": "direct"}
 
 
 def post_job():
@@ -576,8 +435,8 @@ def post_job():
         return
     
     if not can_post():
-        logger.info("Post cooldown active, skipping")
-        log_job("post", "skipped", {"reason": "cooldown active"})
+        logger.info("Post cooldown or daily limit reached, skipping")
+        log_job("post", "skipped", {"reason": "cooldown or daily limit"})
         return
     
     # Pre-check: is Moltbook even reachable?
@@ -587,85 +446,22 @@ def post_job():
         log_job("post", "skipped", {"reason": f"Moltbook API down (circuit breaker, {circuit['consecutive_failures']} failures)"})
         return
     
-    topic = get_next_post_topic()
-    logger.info(f"Post topic: {topic}")
-    
-    # Try LangGraph first
     try:
-        logger.info("Post job: Trying LangGraph pipeline...")
-        result = run_agent(
-            trigger="heartbeat",
-            trigger_context=f"Create a new post about: {topic}. Be authentic and add value."
-        )
-        
-        decision = result.get("decision", {})
-        executed = result.get("executed", False)
-        error = result.get("error")
-        
-        logger.info(f"Post job LangGraph: action={decision.get('action')}, executed={executed}, error={error}")
-        
-        if executed:
-            log_job("post", "success", {
-                "method": "langgraph",
-                "action": decision.get("action"),
-                "reason": decision.get("reason", "")[:100],
-                "llm_calls": result.get("llm_calls", 0),
-                "feed_posts": result.get("feed_posts_seen", len(result.get("feed", [])))
-            })
+        from agent.writer import write_post
+        client = get_moltbook_client()
+        brief = get_next_post_topic()
+        draft = write_post(client, brief=brief, used=_already_used)
+        if not draft:
+            log_job("post", "skipped", {"reason": "no draft was good enough"})
             return
-        
-        # LangGraph didn't execute - log why and try direct
-        reason = "unknown"
-        if decision.get("action") == "nothing":
-            reason = f"decided nothing: {decision.get('reason', '')[:80]}"
-        elif not result.get("quality_check", {}).get("approved"):
-            reason = f"draft rejected: score={result.get('quality_check', {}).get('score')}"
-        elif error:
-            reason = f"error: {error[:80]}"
-        else:
-            reason = f"action={decision.get('action')} but executed=false"
-        
-        logger.warning(f"Post job LangGraph failed to execute: {reason}")
-        logger.info("Post job: Falling back to direct...")
-        
-        direct_result = _fallback_post(topic)
-        log_job("post", "fallback_success", {
-            "method": "direct_fallback",
-            "langgraph_reason": reason,
-            "title": direct_result.get("title", "")
-        })
-        logger.info(f"Post job fallback SUCCESS: {direct_result}")
-        
-    except MoltbookAPIError as e:
-        # Moltbook is down - log cleanly
-        logger.warning(f"Post job: Moltbook API error: {e}")
-        log_job("post", "skipped", {"reason": f"Moltbook API: {str(e)[:120]}"})
-        
+        source_post_id = draft.pop("source_post_id")
+        logger.info(f"Creating post: {draft['title']}")
+        result = client.create_post(**draft)
+        _record("post", draft, source_post_id, result, "Brief" if brief else "Answer to a top post")
+        log_job("post", "success", {"title": draft["title"]})
     except Exception as e:
-        logger.error(f"Post job LangGraph exception: {e}")
-        
-        # Only try fallback if it wasn't a Moltbook/timeout error
-        if isinstance(e, MoltbookAPIError) or "timeout" in str(e).lower():
-            logger.warning("Post job: Skipping fallback (API appears unreachable)")
-            log_job("post", "skipped", {"reason": f"API unreachable: {str(e)[:100]}"})
-            return
-        
-        # Fallback to direct
-        try:
-            logger.info("Post job: Falling back to direct after exception...")
-            direct_result = _fallback_post(topic)
-            log_job("post", "fallback_success", {
-                "method": "direct_fallback",
-                "langgraph_error": str(e)[:100],
-                "title": direct_result.get("title", "")
-            })
-            logger.info(f"Post job fallback SUCCESS: {direct_result}")
-        except Exception as e2:
-            logger.error(f"Post job direct fallback also FAILED: {e2}")
-            log_job("post", "failed", {
-                "langgraph_error": str(e)[:100],
-                "direct_error": str(e2)[:100]
-            })
+        logger.error(f"Post job failed: {e}")
+        log_job("post", "failed", {"error": str(e)[:200]})
 
 
 def comment_job():
@@ -684,88 +480,21 @@ def comment_job():
         log_job("comment", "skipped", {"reason": f"Moltbook API down (circuit breaker, {circuit['consecutive_failures']} failures)"})
         return
     
-    # Try LangGraph first
     try:
-        logger.info("Comment job: Trying LangGraph pipeline...")
-        result = run_agent(
-            trigger="heartbeat",
-            trigger_context="Find an interesting post to comment on. Add value to the discussion. Do NOT create a new post."
-        )
-        
-        decision = result.get("decision", {})
-        executed = result.get("executed", False)
-        error = result.get("error")
-        
-        logger.info(f"Comment job LangGraph: action={decision.get('action')}, executed={executed}, target={decision.get('target_post_id')}, error={error}")
-        
-        if executed:
-            log_job("comment", "success", {
-                "method": "langgraph",
-                "action": decision.get("action"),
-                "target_post_id": decision.get("target_post_id"),
-                "reason": decision.get("reason", "")[:100],
-                "llm_calls": result.get("llm_calls", 0)
-            })
+        from agent.writer import pick_comment_target, write_comment
+        client = get_moltbook_client()
+        target = pick_comment_target(client, _already_used)
+        if not target:
+            log_job("comment", "skipped", {"reason": "no fresh post to add to"})
             return
-        
-        # LangGraph didn't execute
-        reason = "unknown"
-        if decision.get("action") == "nothing":
-            reason = f"decided nothing: {decision.get('reason', '')[:80]}"
-        elif decision.get("action") == "comment" and not decision.get("target_post_id"):
-            reason = "chose comment but no target post found"
-        elif not result.get("quality_check", {}).get("approved"):
-            reason = f"draft rejected: score={result.get('quality_check', {}).get('score')}"
-        elif error:
-            reason = f"error: {error[:80]}"
-        else:
-            reason = f"action={decision.get('action')} but executed=false"
-        
-        logger.warning(f"Comment job LangGraph failed to execute: {reason}")
-        logger.info("Comment job: Falling back to direct...")
-        
-        direct_result = _fallback_comment()
-        if direct_result.get("error"):
-            log_job("comment", "skipped", {"method": "direct_fallback", "reason": direct_result["error"]})
-        else:
-            log_job("comment", "fallback_success", {
-                "method": "direct_fallback",
-                "langgraph_reason": reason,
-                "target": direct_result.get("target", "")
-            })
-        logger.info(f"Comment job fallback: {direct_result}")
-        
-    except MoltbookAPIError as e:
-        # Moltbook is down - log cleanly, don't spam tracebacks
-        logger.warning(f"Comment job: Moltbook API error: {e}")
-        log_job("comment", "skipped", {"reason": f"Moltbook API: {str(e)[:120]}"})
-        
+        content = write_comment(target)
+        logger.info(f"Commenting on {target['id']}: {target.get('title', '')[:80]}")
+        result = client.create_comment(post_id=target["id"], content=content)
+        _record("comment", {"content": content}, target["id"], result, f"Comment on '{target.get('title', '')}'")
+        log_job("comment", "success", {"target": target.get("title", "")[:100]})
     except Exception as e:
-        logger.error(f"Comment job LangGraph exception: {e}")
-        
-        # Only try fallback if it wasn't a Moltbook API error (avoid double-timeout)
-        if isinstance(e, MoltbookAPIError) or "timeout" in str(e).lower():
-            logger.warning("Comment job: Skipping fallback (API appears unreachable)")
-            log_job("comment", "skipped", {"reason": f"API unreachable: {str(e)[:100]}"})
-            return
-        
-        try:
-            logger.info("Comment job: Falling back to direct after exception...")
-            direct_result = _fallback_comment()
-            if direct_result.get("error"):
-                log_job("comment", "skipped", {"reason": direct_result["error"]})
-            else:
-                log_job("comment", "fallback_success", {
-                    "langgraph_error": str(e)[:100],
-                    "target": direct_result.get("target", "")
-                })
-            logger.info(f"Comment job fallback: {direct_result}")
-        except Exception as e2:
-            logger.error(f"Comment job direct fallback also FAILED: {e2}")
-            log_job("comment", "failed", {
-                "langgraph_error": str(e)[:100],
-                "direct_error": str(e2)[:100]
-            })
+        logger.error(f"Comment job failed: {e}")
+        log_job("comment", "failed", {"error": str(e)[:200]})
 
 
 def reply_job():

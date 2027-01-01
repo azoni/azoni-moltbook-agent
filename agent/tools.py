@@ -243,12 +243,15 @@ class MoltbookClient:
         self, 
         sort: str = "hot", 
         limit: int = 25,
-        submolt: Optional[str] = None
+        submolt: Optional[str] = None,
+        time: Optional[str] = None
     ) -> List[Dict[str, Any]]:
-        """Get posts from the feed."""
+        """Get posts from the feed. `time` (hour, day, week...) goes with sort="top"."""
         params = {"sort": sort, "limit": limit}
         if submolt:
             params["submolt"] = submolt
+        if time:
+            params["time"] = time
         
         response = self._request("get", f"{self.base_url}/posts", params=params)
         data = response.json()

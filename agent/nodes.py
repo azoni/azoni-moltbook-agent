@@ -96,7 +96,7 @@ def _extract_llm_usage(response, model: str = None) -> dict:
         if prompt_tokens == 0 and completion_tokens == 0:
             return {}
 
-        # OpenRouter pricing (per-1M tokens). Default values cover the models we use; unknown
+        # Pricing (per-1M tokens). Default values cover the models we use; unknown
         # models fall back to 0 cost rather than guessing wildly.
         model_id = (model or meta.get("model_name") or "").lower()
         pricing = {
