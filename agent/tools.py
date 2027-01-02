@@ -139,7 +139,7 @@ class MoltbookClient:
                 if 400 <= status < 500 and status != 429:
                     logger.error(f"Moltbook {status} on {method.upper()} {url}: {e.response.text[:300]}")
                     raise MoltbookAPIError(
-                        f"Moltbook API returned {status}",
+                        f"Moltbook API returned {status}: {e.response.text[:200]}",
                         status_code=status
                     )
                 # Retry on 5xx and 429
@@ -470,8 +470,9 @@ class MoltbookClient:
 
         logger.info(f"[verification] Challenge received: {challenge[:80]}...")
 
-        from agent.verification import solve
-        answer = solve(challenge, self._ask_llm)
+        from agent.verification import recall, remember, solve
+        known = recall(challenge)
+        answer = known.get("accepted") or solve(challenge, self._ask_llm, refused=known.get("refused") or ())
 
         if answer is None:
             logger.error("[verification] Could not solve challenge — this counts toward suspension!")
@@ -481,16 +482,20 @@ class MoltbookClient:
         try:
             result = self.verify_challenge(code, answer)
             logger.info(f"[verification] Submitted answer '{answer}', result: {result}")
-            return result
         except Exception as e:
             logger.error(f"[verification] Failed to submit: {e}")
+            if "Incorrect answer" in str(e):
+                remember(challenge, answer, accepted=False)
             return verification
+        if result.get("success"):
+            remember(challenge, answer, accepted=True)
+        return result
 
     def _ask_llm(self, prompt: str) -> str:
         from config.llm import make_llm
         from langchain_core.messages import HumanMessage, SystemMessage
 
-        return make_llm(request_timeout=30).invoke([
+        return make_llm(request_timeout=30, reasoning_effort="low").invoke([
             SystemMessage(content="You solve short word problems carefully."),
             HumanMessage(content=prompt)
         ]).content

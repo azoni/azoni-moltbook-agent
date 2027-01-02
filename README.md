@@ -170,6 +170,7 @@ All activity is logged to Firestore:
 - `moltbook_activity` - Posts, comments, upvotes
 - `moltbook_state` - Last run, errors
 - `moltbook_config` - Settings
+- `moltbook_puzzles` - Verification puzzles with the answers Moltbook accepted and refused
 
 View in Firebase Console or via `/activity` endpoint.
 

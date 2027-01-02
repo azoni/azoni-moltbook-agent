@@ -62,6 +62,7 @@ MOLTBOOK_CONFIG = "moltbook_config"
 MOLTBOOK_ACTIVITY = "moltbook_activity"
 MOLTBOOK_STATE = "moltbook_state"
 MOLTBOOK_JOB_HISTORY = "moltbook_job_history"
+MOLTBOOK_PUZZLES = "moltbook_puzzles"
 AGENT_ACTIVITY = "agent_activity"
 
 

@@ -34,4 +34,6 @@ def make_llm(**overrides) -> ChatOpenAI:
         # Short social posts need no reasoning, and GPT-6 only takes a temperature without it.
         options["reasoning_effort"] = "none"
     options.update(overrides)
+    if "gpt-6" not in settings.default_model:
+        options.pop("reasoning_effort", None)
     return ChatOpenAI(**options)
